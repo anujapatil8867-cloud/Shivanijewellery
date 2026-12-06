@@ -1,0 +1,976 @@
+const apiBase = '/api';
+let shopRequestVersion = 0;
+let shopSearchTimer;
+let orderUpdateTimer;
+let orderUpdateRequestActive = false;
+const orderUpdatePollInterval = 12000;
+
+function startHeroSlider() {
+  const slides = Array.from(document.querySelectorAll('.hero-slide'));
+  if (slides.length < 2 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  let activeIndex = slides.findIndex((slide) => slide.classList.contains('is-active'));
+  if (activeIndex < 0) activeIndex = 0;
+
+  setInterval(() => {
+    if (document.hidden) return;
+    slides[activeIndex].classList.remove('is-active');
+    slides[activeIndex].setAttribute('aria-hidden', 'true');
+    activeIndex = (activeIndex + 1) % slides.length;
+    slides[activeIndex].classList.add('is-active');
+    slides[activeIndex].setAttribute('aria-hidden', 'false');
+  }, 5000);
+}
+
+function getAuthToken() {
+  return localStorage.getItem('shivaniJwt') || '';
+}
+
+function setAuthToken(token) {
+  if (token) localStorage.setItem('shivaniJwt', token);
+  else localStorage.removeItem('shivaniJwt');
+}
+
+function getRole() {
+  return localStorage.getItem('shivaniRole') || 'customer';
+}
+
+function setRole(role) {
+  localStorage.setItem('shivaniRole', role);
+  if (window.location.pathname.endsWith('admin.html')) loadAdminDashboard();
+}
+
+function updateRoleSelectors() {
+  document.querySelectorAll('#roleSelector').forEach((select) => {
+    select.value = getRole();
+  });
+}
+
+function openNav() {
+  const nav = document.getElementById('myNav');
+  if (!nav) return;
+  nav.classList.toggle('menu_width');
+  const button = document.querySelector('.custom_menu-btn');
+  if (button) button.classList.toggle('menu_btn-style');
+}
+
+async function apiFetch(endpoint, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (!(options.body instanceof FormData) && options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (getAuthToken()) headers.Authorization = `Bearer ${getAuthToken()}`;
+
+  const response = await fetch(`${apiBase}${endpoint}`, { ...options, headers });
+  const contentType = response.headers.get('content-type') || '';
+  const payload = contentType.includes('application/json') ? await response.json() : await response.text();
+  if (!response.ok) {
+    throw new Error((payload && payload.message) || 'Request failed.');
+  }
+  return payload;
+}
+
+function getStoredData(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (error) {
+    console.error(`Unable to read saved ${key}:`, error);
+    return fallback;
+  }
+}
+
+function saveStoredData(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[character]);
+}
+
+function formatCurrency(value) {
+  return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(Number(value) || 0);
+}
+
+function normalizeCart() {
+  const stored = getStoredData('shivaniCart', []);
+  const quantities = new Map();
+  if (!Array.isArray(stored)) return [];
+  stored.forEach((entry) => {
+    const productId = Number(typeof entry === 'object' ? entry.id : entry);
+    const quantity = Number(typeof entry === 'object' ? entry.quantity : 1);
+    if (Number.isInteger(productId) && productId > 0 && Number.isInteger(quantity) && quantity > 0) {
+      quantities.set(productId, (quantities.get(productId) || 0) + quantity);
+    }
+  });
+  return Array.from(quantities, ([id, quantity]) => ({ id, quantity }));
+}
+
+function updateCartBadge() {
+  const cartCount = document.getElementById('cartCount');
+  if (cartCount) cartCount.textContent = normalizeCart().reduce((total, item) => total + item.quantity, 0);
+}
+
+function buildProductCard(product) {
+  const wishlist = getStoredData('shivaniWishlist', []);
+  const isLoved = wishlist.includes(Number(product.id));
+  const outOfStock = Number(product.stock) <= 0;
+  return `
+    <div class="col-sm-6 col-md-4 col-lg-3">
+      <div class="box product-card">
+        <div class="img-box"><img src="${escapeHtml(product.image)}" alt="${escapeHtml(product.name)}" loading="lazy" /></div>
+        <div class="detail-box">
+          <div class="product-main"><h6>${escapeHtml(product.name)}</h6><p>${escapeHtml(product.category)}</p></div>
+          <h6>Price <span>${formatCurrency(product.price)}</span></h6>
+        </div>
+        <div class="product-actions">
+          <button class="tiny-btn wishlist-btn ${isLoved ? 'active' : ''}" data-action="wishlist" data-id="${Number(product.id)}" aria-label="${isLoved ? 'Remove from' : 'Add to'} wishlist"><i class="fa ${isLoved ? 'fa-heart' : 'fa-heart-o'}" aria-hidden="true"></i></button>
+          <button class="tiny-btn add-cart" data-action="cart" data-id="${Number(product.id)}" ${outOfStock ? 'disabled' : ''}>${outOfStock ? 'Out of stock' : 'Add to cart'}</button>
+        </div>
+        <div class="new"><span>${escapeHtml(product.tag || 'New')}</span></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderFeaturedProducts(products) {
+  const container = document.getElementById('featuredProducts');
+  if (container) container.innerHTML = (products || []).slice(0, 4).map(buildProductCard).join('');
+}
+
+function renderShopProducts(products) {
+  const grid = document.getElementById('shopProductGrid');
+  if (!grid) return;
+  grid.innerHTML = products.length
+    ? products.map(buildProductCard).join('')
+    : '<div class="col-12 empty-state"><p>No products match your search.</p></div>';
+}
+
+function showStatus(elementId, message, kind = 'success') {
+  const statusBox = document.getElementById(elementId);
+  if (!statusBox) return;
+  statusBox.textContent = message;
+  statusBox.className = `form-status ${kind}`;
+}
+
+function renderCustomerAccount() {
+  const forms = document.getElementById('customerAuthForms');
+  const accountPanel = document.getElementById('customerAccountPanel');
+  if (!forms || !accountPanel) return;
+
+  const user = getStoredData('shivaniUser', {});
+  const isCustomer = Boolean(getAuthToken()) && user.role === 'customer';
+  forms.classList.toggle('hidden', isCustomer);
+  accountPanel.classList.toggle('hidden', !isCustomer);
+  if (isCustomer) {
+    document.getElementById('customerAccountName').textContent = user.name || 'Customer';
+    document.getElementById('customerAccountEmail').textContent = user.email || '';
+  }
+}
+
+function formatOrderDate(value) {
+  if (!value) return 'Date unavailable';
+  const date = new Date(`${String(value).replace(' ', 'T')}Z`);
+  if (Number.isNaN(date.getTime())) return 'Date unavailable';
+  return new Intl.DateTimeFormat('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  }).format(date);
+}
+
+function renderCustomerOrders(orders) {
+  const list = document.getElementById('customerOrdersList');
+  if (!list) return;
+  setEmptyState('customerOrdersEmpty', orders.length === 0);
+  if (!orders.length) {
+    list.innerHTML = '';
+    return;
+  }
+
+  const milestones = ['Pending', 'Processing', 'Completed'];
+  list.innerHTML = orders.map((order) => {
+    const status = String(order.status || 'Pending');
+    const cancelled = status === 'Cancelled';
+    const currentMilestoneIndex = milestones.indexOf(status);
+    const timeline = milestones.map((milestone, index) => {
+      const reached = !cancelled && currentMilestoneIndex >= index;
+      const historyEntry = (order.history || []).find((entry) => entry.status === milestone);
+      return `<li class="order-timeline-step${reached ? ' reached' : ''}${status === milestone ? ' current' : ''}">
+        <span class="order-timeline-dot" aria-hidden="true"></span>
+        <span class="order-timeline-label">${milestone}</span>
+        <time>${historyEntry ? formatOrderDate(historyEntry.changed_at) : 'Not yet'}</time>
+      </li>`;
+    }).join('');
+    const history = (order.history || []).map((entry) => `
+      <li class="order-history-entry${entry.status === 'Cancelled' ? ' cancelled' : ''}">
+        <span class="order-history-dot" aria-hidden="true"></span>
+        <div><strong>${escapeHtml(entry.status)}</strong><time>${escapeHtml(formatOrderDate(entry.changed_at))}</time></div>
+      </li>
+    `).join('');
+    const items = (order.items || []).map((item) => `
+      <li><span>${escapeHtml(item.product_name)} <small>× ${Number(item.quantity)}</small></span><strong>${formatCurrency(Number(item.unit_price) * Number(item.quantity))}</strong></li>
+    `).join('');
+
+    return `<article class="customer-order-card">
+      <div class="customer-order-topline">
+        <div><span class="admin-eyebrow">ORDER #${Number(order.id)}</span><time>${escapeHtml(formatOrderDate(order.created_at))}</time></div>
+        <span class="order-status-badge ${cancelled ? 'cancelled' : escapeHtml(status.toLowerCase())}">${escapeHtml(status)}</span>
+      </div>
+      <div class="customer-order-summary">
+        <h4>Order summary</h4>
+        <ul class="customer-order-items">${items || `<li><span>${escapeHtml(order.item_name || 'Order items')}</span></li>`}</ul>
+        <div class="customer-order-total"><span>Order total</span><strong>${formatCurrency(order.total)}</strong></div>
+      </div>
+      <div class="order-tracking">
+        <h4>Status tracking</h4>
+        ${cancelled ? '<p class="order-cancelled-note">This order was cancelled. See the status history below for updates.</p>' : `<ol class="order-timeline">${timeline}</ol>`}
+        <details class="order-history-details">
+          <summary>View status history (${(order.history || []).length} ${(order.history || []).length === 1 ? 'update' : 'updates'})</summary>
+          <ol class="order-history-list">${history}</ol>
+        </details>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+function customerOrderCursorKey() {
+  const user = getStoredData('shivaniUser', {});
+  return `shivaniOrderStatusCursor:${user.id}`;
+}
+
+function readOrderUpdateCursor() {
+  const parsed = Number(localStorage.getItem(customerOrderCursorKey()));
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function saveOrderUpdateCursor(id) {
+  if (Number.isSafeInteger(id) && id >= 0) {
+    localStorage.setItem(customerOrderCursorKey(), String(id));
+  }
+}
+
+function showOrderStatusToast(update) {
+  let region = document.getElementById('customerToastRegion');
+  if (!region) {
+    region = document.createElement('div');
+    region.id = 'customerToastRegion';
+    region.className = 'customer-toast-region';
+    region.setAttribute('role', 'region');
+    region.setAttribute('aria-label', 'Order notifications');
+    region.setAttribute('aria-live', 'polite');
+    document.body.append(region);
+  }
+
+  const toast = document.createElement('div');
+  toast.className = `customer-toast${update.status === 'Cancelled' ? ' cancelled' : ''}`;
+  toast.setAttribute('role', 'status');
+
+  const icon = document.createElement('span');
+  icon.className = 'customer-toast-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = update.status === 'Completed' ? '✓' : update.status === 'Cancelled' ? '!' : '↗';
+
+  const copy = document.createElement('div');
+  copy.className = 'customer-toast-copy';
+  const title = document.createElement('strong');
+  title.textContent = `Order #${update.orderId} update`;
+  const message = document.createElement('span');
+  message.textContent = `Your order is now ${update.status}.`;
+  copy.append(title, message);
+
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'customer-toast-dismiss';
+  dismiss.setAttribute('aria-label', 'Dismiss notification');
+  dismiss.textContent = '×';
+  toast.append(icon, copy, dismiss);
+  region.append(toast);
+
+  let timeout;
+  const removeToast = () => {
+    clearTimeout(timeout);
+    toast.classList.add('leaving');
+    toast.addEventListener('transitionend', () => toast.remove(), { once: true });
+    setTimeout(() => toast.remove(), 300);
+  };
+  dismiss.addEventListener('click', removeToast);
+  timeout = setTimeout(removeToast, 8000);
+}
+
+async function checkCustomerOrderUpdates() {
+  if (orderUpdateRequestActive || document.hidden || !getAuthToken()) return;
+  const user = getStoredData('shivaniUser', {});
+  if (user.role !== 'customer') return;
+  orderUpdateRequestActive = true;
+
+  try {
+    let cursor = readOrderUpdateCursor();
+    if (cursor === null) {
+      const snapshot = await apiFetch('/my/orders');
+      cursor = snapshot.reduce((latest, order) => Math.max(
+        latest,
+        ...(order.history || []).map((entry) => Number(entry.id) || 0)
+      ), 0);
+      saveOrderUpdateCursor(cursor);
+      renderCustomerOrders(snapshot);
+      showStatus('customerOrdersStatus', snapshot.length ? '' : 'Your order history is up to date.');
+      return;
+    }
+
+    const result = await apiFetch(`/my/order-updates?after=${cursor}`);
+    const updates = result.updates || [];
+    if (!updates.length) return;
+
+    for (const update of updates) {
+      showOrderStatusToast(update);
+      cursor = Math.max(cursor, Number(update.id));
+    }
+    saveOrderUpdateCursor(cursor);
+
+    const orders = await apiFetch('/my/orders');
+    renderCustomerOrders(orders);
+    showStatus('customerOrdersStatus', '');
+  } catch (error) {
+    console.error('Unable to check for customer order updates:', error);
+  } finally {
+    orderUpdateRequestActive = false;
+  }
+}
+
+function startCustomerOrderUpdatePolling() {
+  clearInterval(orderUpdateTimer);
+  if (!getAuthToken() || getStoredData('shivaniUser', {}).role !== 'customer') return;
+  orderUpdateTimer = setInterval(checkCustomerOrderUpdates, orderUpdatePollInterval);
+}
+
+async function loadCustomerOrders() {
+  const list = document.getElementById('customerOrdersList');
+  if (!list || !getAuthToken()) return;
+  const refreshButton = document.getElementById('refreshCustomerOrders');
+  if (refreshButton) refreshButton.disabled = true;
+  showStatus('customerOrdersStatus', 'Loading your orders…');
+  try {
+    const orders = await apiFetch('/my/orders');
+    renderCustomerOrders(orders);
+    showStatus('customerOrdersStatus', orders.length ? '' : 'Your order history is up to date.');
+    const highestHistoryId = orders.reduce((latest, order) => Math.max(
+      latest,
+      ...(order.history || []).map((entry) => Number(entry.id) || 0)
+    ), 0);
+    if (readOrderUpdateCursor() === null) saveOrderUpdateCursor(highestHistoryId);
+    startCustomerOrderUpdatePolling();
+  } catch (error) {
+    console.error('Unable to load customer order history:', error);
+    showStatus('customerOrdersStatus', error.message || 'Unable to load your orders.', 'error');
+  } finally {
+    if (refreshButton) refreshButton.disabled = false;
+  }
+}
+
+async function initializeCustomerOrderPolling() {
+  if (!getAuthToken() || getStoredData('shivaniUser', {}).role !== 'customer') return;
+  if (readOrderUpdateCursor() === null) {
+    const orders = await apiFetch('/my/orders');
+    const highestHistoryId = orders.reduce((latest, order) => Math.max(
+      latest,
+      ...(order.history || []).map((entry) => Number(entry.id) || 0)
+    ), 0);
+    saveOrderUpdateCursor(highestHistoryId);
+  }
+  startCustomerOrderUpdatePolling();
+  await checkCustomerOrderUpdates();
+}
+
+async function loadProducts() {
+  try {
+    const products = await apiFetch('/products');
+    saveStoredData('shivaniProducts', products);
+    renderFeaturedProducts(products);
+    renderShopProducts(products);
+    updateCartBadge();
+    return products;
+  } catch (error) {
+    console.error('Failed to load products:', error);
+    const fallback = getStoredData('shivaniProducts', []);
+    renderFeaturedProducts(fallback);
+    renderShopProducts(fallback);
+    updateCartBadge();
+    return fallback;
+  }
+}
+
+async function loadShopCategories() {
+  const container = document.getElementById('categoryFilters');
+  if (!container) return;
+  try {
+    const categories = await apiFetch('/categories');
+    container.innerHTML = ['All', ...categories].map((category, index) =>
+      `<button class="category-chip${index === 0 ? ' active' : ''}" data-category="${escapeHtml(category)}">${escapeHtml(category)}</button>`
+    ).join('');
+  } catch (error) {
+    console.error('Failed to load categories:', error);
+    container.innerHTML = '<span class="filter-error">Categories could not be loaded.</span>';
+  }
+}
+
+async function loadShopProducts() {
+  const version = ++shopRequestVersion;
+  const category = document.querySelector('.category-chip.active')?.dataset.category || 'All';
+  const search = document.getElementById('shopSearch')?.value.trim() || '';
+  const params = new URLSearchParams();
+  if (category !== 'All') params.set('category', category);
+  if (search) params.set('search', search);
+  try {
+    const products = await apiFetch(`/products${params.size ? `?${params.toString()}` : ''}`);
+    if (version !== shopRequestVersion) return;
+    renderShopProducts(products);
+  } catch (error) {
+    if (version !== shopRequestVersion) return;
+    console.error('Failed to filter products:', error);
+    const grid = document.getElementById('shopProductGrid');
+    if (grid) grid.innerHTML = `<div class="col-12 empty-state"><p>${escapeHtml(error.message)}</p></div>`;
+  }
+}
+
+async function handleCustomerLogin(event) {
+  event.preventDefault();
+  const formData = new FormData(event.target);
+  try {
+    const response = await apiFetch('/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: (formData.get('email') || '').toString().trim(),
+        password: (formData.get('password') || '').toString()
+      })
+    });
+    if (response.user.role !== 'customer') throw new Error('Please sign in with a customer account.');
+    setAuthToken(response.token);
+    localStorage.setItem('shivaniUser', JSON.stringify(response.user));
+    renderCustomerAccount();
+    await loadCustomerOrders();
+  } catch (error) {
+    showStatus('customerLoginStatus', error.message || 'Login failed.', 'error');
+  }
+}
+
+async function handleCustomerRegister(event) {
+  event.preventDefault();
+  const formData = new FormData(event.target);
+  try {
+    const response = await apiFetch('/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: (formData.get('name') || '').toString().trim(),
+        email: (formData.get('email') || '').toString().trim(),
+        password: (formData.get('password') || '').toString()
+      })
+    });
+    setAuthToken(response.token);
+    localStorage.setItem('shivaniUser', JSON.stringify(response.user));
+    event.target.reset();
+    renderCustomerAccount();
+    await loadCustomerOrders();
+  } catch (error) {
+    showStatus('customerRegisterStatus', error.message || 'Registration failed.', 'error');
+  }
+}
+
+async function handleEnquirySubmit(event) {
+  event.preventDefault();
+  const formData = new FormData(event.target);
+  try {
+    await apiFetch('/enquiries', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: (formData.get('name') || '').toString().trim(),
+        phone: (formData.get('phone') || '').toString().trim(),
+        item: (formData.get('item') || '').toString().trim(),
+        message: (formData.get('message') || '').toString().trim()
+      })
+    });
+    showStatus('enquiryStatus', 'Your enquiry has been submitted successfully.', 'success');
+    event.target.reset();
+  } catch (error) {
+    showStatus('enquiryStatus', error.message || 'Unable to submit enquiry.', 'error');
+  }
+}
+
+function addToCart(productId) {
+  const cart = normalizeCart();
+  const item = cart.find((entry) => entry.id === Number(productId));
+  if (item && item.quantity >= 99) {
+    window.alert('You can add up to 99 of one product per order.');
+    return;
+  }
+  if (item) item.quantity += 1;
+  else cart.push({ id: Number(productId), quantity: 1 });
+  saveStoredData('shivaniCart', cart);
+  updateCartBadge();
+  window.alert('Product added to cart.');
+}
+
+function toggleWishlist(productId) {
+  const wishlist = getStoredData('shivaniWishlist', []);
+  const index = wishlist.indexOf(Number(productId));
+  if (index >= 0) wishlist.splice(index, 1);
+  else wishlist.push(Number(productId));
+  saveStoredData('shivaniWishlist', wishlist);
+  loadProducts();
+}
+
+async function handleAdminLogin(event) {
+  event.preventDefault();
+  const formData = new FormData(event.target);
+  try {
+    const response = await apiFetch('/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: (formData.get('email') || '').toString().trim(),
+        password: (formData.get('password') || '').toString()
+      })
+    });
+    if (response.user.role !== 'admin') throw new Error('This account is not an admin account.');
+    setAuthToken(response.token);
+    localStorage.setItem('shivaniUser', JSON.stringify(response.user));
+    setRole('admin');
+    showStatus('adminLoginStatus', 'Admin login successful.', 'success');
+  } catch (error) {
+    showStatus('adminLoginStatus', error.message || 'Invalid admin credentials.', 'error');
+  }
+}
+
+function logoutAdmin() {
+  setAuthToken('');
+  localStorage.removeItem('shivaniUser');
+  localStorage.setItem('shivaniRole', 'customer');
+  window.location.href = 'index.html';
+}
+
+function logoutCustomer() {
+  clearInterval(orderUpdateTimer);
+  setAuthToken('');
+  localStorage.removeItem('shivaniUser');
+  localStorage.setItem('shivaniRole', 'customer');
+  renderCustomerAccount();
+  document.getElementById('customerOrdersList')?.replaceChildren();
+  document.getElementById('customerOrdersStatus')?.replaceChildren();
+  document.getElementById('customerOrdersEmpty')?.classList.add('hidden');
+  showStatus('customerLoginStatus', 'You have signed out.', 'success');
+}
+
+function setEmptyState(id, isEmpty) {
+  document.getElementById(id)?.classList.toggle('hidden', !isEmpty);
+}
+
+async function loadAdminDashboard() {
+  const dashboard = document.getElementById('adminDashboard');
+  const loginCard = document.getElementById('adminLoginCard');
+  const loginSection = document.querySelector('.admin-login-section');
+  if (!dashboard || !loginCard) return;
+
+  const user = getStoredData('shivaniUser', {});
+  const isAdmin = Boolean(getAuthToken()) && getRole() === 'admin' && user.role === 'admin';
+  dashboard.classList.toggle('hidden', !isAdmin);
+  loginCard.classList.toggle('hidden', isAdmin);
+  loginSection?.classList.toggle('hidden', isAdmin);
+  if (!isAdmin) return;
+
+  try {
+    const [products, customers, orders, enquiries, categories] = await Promise.all([
+      apiFetch('/products'),
+      apiFetch('/customers'),
+      apiFetch('/orders'),
+      apiFetch('/enquiries'),
+      apiFetch('/categories')
+    ]);
+    saveStoredData('shivaniProducts', products);
+
+    document.getElementById('metricRevenue').textContent = formatCurrency(orders
+      .filter((order) => order.status !== 'Cancelled')
+      .reduce((sum, order) => sum + Number(order.total || 0), 0));
+    document.getElementById('metricOrders').textContent = orders.length;
+    document.getElementById('metricEnquiries').textContent = enquiries.length;
+    document.getElementById('metricStock').textContent = products.filter((product) => Number(product.stock) < 5).length;
+    document.getElementById('inventoryCount').textContent = `${products.length} ${products.length === 1 ? 'product' : 'products'}`;
+
+    const tableBody = document.getElementById('adminProductTable');
+    tableBody.innerHTML = products.map((product) => `
+      <tr>
+        <td><div class="inventory-product"><img src="${escapeHtml(product.image)}" alt="" /><span>${escapeHtml(product.name)}</span></div></td>
+        <td>${escapeHtml(product.category)}</td>
+        <td>${formatCurrency(product.price)}</td>
+        <td><span class="stock-indicator${Number(product.stock) < 5 ? ' low' : ''}">${Number(product.stock)}</span></td>
+        <td class="admin-actions"><button class="tiny-btn admin-edit" data-action="edit-product" data-id="${Number(product.id)}">Edit</button><button class="tiny-btn admin-delete" data-action="delete-product" data-id="${Number(product.id)}">Delete</button></td>
+      </tr>
+    `).join('');
+    setEmptyState('inventoryEmptyState', products.length === 0);
+    document.getElementById('productCategoryOptions').innerHTML = categories.map((category) => `<option value="${escapeHtml(category)}"></option>`).join('');
+
+    document.getElementById('customerList').innerHTML = customers.filter((customer) => customer.role === 'customer').map((customer) => `
+      <li><strong>${escapeHtml(customer.name)}</strong><span>${escapeHtml(customer.email)}</span></li>
+    `).join('');
+    setEmptyState('customersEmptyState', customers.filter((customer) => customer.role === 'customer').length === 0);
+
+    const orderTable = document.getElementById('adminOrderTable');
+    orderTable.innerHTML = orders.map((order) => {
+      const items = order.items?.length
+        ? order.items.map((item) => `${escapeHtml(item.product_name)} × ${Number(item.quantity)}`).join('<br />')
+        : escapeHtml(order.item_name || 'Order');
+      return `<tr>
+        <td>#${Number(order.id)}<small>${escapeHtml(order.created_at || '')}</small></td>
+        <td>${escapeHtml(order.customer_name)}</td>
+        <td>${items}</td>
+        <td>${formatCurrency(order.total)}</td>
+        <td><select class="order-status-select" data-action="order-status" data-id="${Number(order.id)}" aria-label="Update order ${Number(order.id)} status">
+          ${['Pending', 'Processing', 'Completed', 'Cancelled'].map((status) => `<option${order.status === status ? ' selected' : ''}>${status}</option>`).join('')}
+        </select></td>
+      </tr>`;
+    }).join('');
+    setEmptyState('ordersEmptyState', orders.length === 0);
+
+    document.getElementById('adminEnquiryList').innerHTML = enquiries.map((enquiry) => `
+      <li><div><strong>${escapeHtml(enquiry.name)}</strong><span>${escapeHtml(enquiry.phone)} · ${escapeHtml(enquiry.item)}</span><p>${escapeHtml(enquiry.message || 'No additional message.')}</p></div><time>${escapeHtml(enquiry.created_at || '')}</time></li>
+    `).join('');
+    setEmptyState('enquiriesEmptyState', enquiries.length === 0);
+  } catch (error) {
+    console.error('Admin dashboard load failed:', error);
+    if (/authentication|required|invalid|expired/i.test(error.message)) {
+      setAuthToken('');
+      localStorage.removeItem('shivaniUser');
+      localStorage.setItem('shivaniRole', 'customer');
+      dashboard.classList.add('hidden');
+      loginCard.classList.remove('hidden');
+      loginSection?.classList.remove('hidden');
+    }
+    showStatus('adminDashboardStatus', error.message || 'Unable to load dashboard.', 'error');
+  }
+}
+
+function resetProductForm() {
+  document.getElementById('productForm')?.reset();
+  document.getElementById('productId').value = '';
+  document.getElementById('currentProductImage').value = '';
+  document.getElementById('productFormHeading').textContent = 'Add a product';
+  document.getElementById('saveProductBtn').textContent = 'Save product';
+  document.getElementById('cancelProductEdit').classList.add('hidden');
+  document.getElementById('productImagePreview').classList.add('hidden');
+  document.getElementById('productImagePreview').removeAttribute('src');
+  showStatus('productFormStatus', '');
+}
+
+function fillProductForm(productId) {
+  const product = getStoredData('shivaniProducts', []).find((item) => Number(item.id) === Number(productId));
+  if (!product) return;
+  document.getElementById('productId').value = product.id;
+  document.getElementById('productName').value = product.name;
+  document.getElementById('productCategory').value = product.category;
+  document.getElementById('productPrice').value = product.price;
+  document.getElementById('productStock').value = product.stock;
+  document.getElementById('currentProductImage').value = product.image;
+  document.getElementById('productImage').value = '';
+  document.getElementById('productFormHeading').textContent = 'Update product';
+  document.getElementById('saveProductBtn').textContent = 'Save changes';
+  document.getElementById('cancelProductEdit').classList.remove('hidden');
+  const preview = document.getElementById('productImagePreview');
+  preview.src = product.image;
+  preview.classList.remove('hidden');
+  document.getElementById('productForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+async function uploadProductImage(file) {
+  const body = new FormData();
+  body.append('image', file);
+  const response = await apiFetch('/uploads', { method: 'POST', body });
+  return response.image;
+}
+
+async function handleProductSubmit(event) {
+  event.preventDefault();
+  const productId = document.getElementById('productId').value;
+  const file = document.getElementById('productImage').files[0];
+  const submitButton = document.getElementById('saveProductBtn');
+  submitButton.disabled = true;
+  showStatus('productFormStatus', 'Saving product…');
+  try {
+    let image = document.getElementById('currentProductImage').value;
+    if (file) image = await uploadProductImage(file);
+    if (!image) throw new Error('Choose an image for this product.');
+
+    const payload = {
+      name: document.getElementById('productName').value.trim(),
+      category: document.getElementById('productCategory').value.trim(),
+      price: Number(document.getElementById('productPrice').value),
+      stock: Number(document.getElementById('productStock').value),
+      image,
+      tag: productId ? 'Updated' : 'New'
+    };
+    if (!payload.name || !payload.category || !Number.isFinite(payload.price) || payload.price < 0 ||
+        !Number.isInteger(payload.stock) || payload.stock < 0) {
+      throw new Error('Enter a name, category, valid price, and whole-number stock quantity.');
+    }
+
+    if (productId) {
+      await apiFetch(`/products/${productId}`, { method: 'PUT', body: JSON.stringify(payload) });
+    } else {
+      await apiFetch('/products', { method: 'POST', body: JSON.stringify(payload) });
+    }
+    resetProductForm();
+    await loadProducts();
+    await loadAdminDashboard();
+    showStatus('productFormStatus', 'Product saved successfully.', 'success');
+  } catch (error) {
+    console.error('Product save failed:', error);
+    showStatus('productFormStatus', error.message || 'Unable to save product.', 'error');
+  } finally {
+    submitButton.disabled = false;
+  }
+}
+
+async function deleteProduct(productId) {
+  if (!window.confirm('Delete this product from the collection?')) return;
+  try {
+    await apiFetch(`/products/${productId}`, { method: 'DELETE' });
+    await loadProducts();
+    await loadAdminDashboard();
+  } catch (error) {
+    console.error('Delete product failed:', error);
+    window.alert(error.message || 'Unable to delete product.');
+  }
+}
+
+async function updateOrderStatus(orderId, status, select) {
+  select.disabled = true;
+  try {
+    const result = await apiFetch(`/orders/${orderId}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+    const notification = result.whatsapp;
+    const notificationKind = notification ? (notification.sent ? 'success' : 'error') : 'success';
+    showStatus('adminDashboardStatus', result.message || `Order #${orderId} updated to ${status}.`, notificationKind);
+  } catch (error) {
+    console.error('Order status update failed:', error);
+    window.alert(error.message || 'Unable to update order status.');
+    await loadAdminDashboard();
+  } finally {
+    select.disabled = false;
+  }
+}
+
+function renderCartPage(products) {
+  const container = document.getElementById('cartItems');
+  if (!container) return;
+  const cart = normalizeCart();
+  const productMap = new Map(products.map((product) => [Number(product.id), product]));
+  const items = cart.map((entry) => ({ ...entry, product: productMap.get(entry.id) })).filter((entry) => entry.product);
+  saveStoredData('shivaniCart', items.map(({ id, quantity }) => ({ id, quantity })));
+  updateCartBadge();
+
+  container.innerHTML = items.length ? items.map(({ id, quantity, product }) => `
+    <article class="cart-item">
+      <img src="${escapeHtml(product.image)}" alt="${escapeHtml(product.name)}" />
+      <div class="cart-item-info"><h3>${escapeHtml(product.name)}</h3><p>${escapeHtml(product.category)}</p><strong>${formatCurrency(product.price)}</strong></div>
+      <label class="cart-quantity-label">Qty<input type="number" min="1" max="99" value="${quantity}" data-action="cart-quantity" data-id="${id}" aria-label="Quantity for ${escapeHtml(product.name)}" /></label>
+      <div class="cart-line-total"><strong>${formatCurrency(Number(product.price) * quantity)}</strong><button class="cart-remove-btn" type="button" data-action="remove-cart" data-id="${id}">Remove</button></div>
+    </article>
+  `).join('') : '<div class="cart-empty"><i class="fa fa-shopping-bag" aria-hidden="true"></i><h2>Your cart is waiting</h2><p>Discover a piece that feels like you.</p><a class="theme-btn" href="shop.html">Explore the collection</a></div>';
+
+  const quantity = items.reduce((sum, item) => sum + item.quantity, 0);
+  const total = items.reduce((sum, item) => sum + Number(item.product.price) * item.quantity, 0);
+  document.getElementById('cartItemCount').textContent = quantity;
+  document.getElementById('cartTotal').textContent = formatCurrency(total);
+  document.getElementById('checkoutForm').classList.toggle('hidden', items.length === 0);
+  const user = getStoredData('shivaniUser', {});
+  document.getElementById('checkoutLoginNotice').classList.toggle('hidden', items.length === 0 || (getAuthToken() && user.role === 'customer'));
+}
+
+async function handleCheckoutSubmit(event) {
+  event.preventDefault();
+  const user = getStoredData('shivaniUser', {});
+  if (!getAuthToken() || user.role !== 'customer') {
+    showStatus('checkoutStatus', 'Please sign in with a customer account before placing an order.', 'error');
+    document.getElementById('checkoutLoginNotice').classList.remove('hidden');
+    return;
+  }
+  const items = normalizeCart();
+  if (!items.length) {
+    showStatus('checkoutStatus', 'Your cart is empty.', 'error');
+    return;
+  }
+  const button = document.getElementById('placeOrderBtn');
+  button.disabled = true;
+  showStatus('checkoutStatus', 'Placing your order…');
+  try {
+    const formData = new FormData(event.target);
+    const response = await apiFetch('/orders', {
+      method: 'POST',
+      body: JSON.stringify({
+        items: items.map(({ id, quantity }) => ({ productId: id, quantity })),
+        phone: (formData.get('phone') || '').toString().trim(),
+        address: (formData.get('address') || '').toString().trim(),
+        whatsappOptIn: formData.get('whatsappOptIn') === 'on'
+      })
+    });
+    saveStoredData('shivaniCart', []);
+    updateCartBadge();
+    showStatus('checkoutStatus', `Order #${response.orderId} placed successfully. We’ll contact you to confirm delivery and payment.`, 'success');
+    event.target.reset();
+    const products = await apiFetch('/products');
+    renderCartPage(products);
+  } catch (error) {
+    console.error('Checkout failed:', error);
+    showStatus('checkoutStatus', error.message || 'Unable to place your order.', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadCartPage() {
+  if (!document.getElementById('cartItems')) return;
+  try {
+    const products = await apiFetch('/products');
+    saveStoredData('shivaniProducts', products);
+    renderCartPage(products);
+  } catch (error) {
+    console.error('Failed to load cart products:', error);
+    showStatus('checkoutStatus', error.message || 'Unable to load cart products.', 'error');
+  }
+}
+
+function bindActions() {
+  document.addEventListener('click', (event) => {
+    const element = event.target.closest('[data-action]');
+    if (!element) return;
+    const productId = Number(element.dataset.id);
+    switch (element.dataset.action) {
+      case 'wishlist':
+        toggleWishlist(productId);
+        break;
+      case 'cart':
+        addToCart(productId);
+        break;
+      case 'edit-product':
+        fillProductForm(productId);
+        break;
+      case 'delete-product':
+        deleteProduct(productId);
+        break;
+      case 'remove-cart': {
+        const cart = normalizeCart().filter((item) => item.id !== productId);
+        saveStoredData('shivaniCart', cart);
+        loadCartPage();
+        break;
+      }
+    }
+  });
+
+  document.addEventListener('change', (event) => {
+    const element = event.target;
+    if (element.matches('[data-action="cart-quantity"]')) {
+      const quantity = Number(element.value);
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+        element.value = Math.min(99, Math.max(1, Number(element.value) || 1));
+      }
+      const cart = normalizeCart();
+      const item = cart.find((entry) => entry.id === Number(element.dataset.id));
+      if (item) item.quantity = Number(element.value);
+      saveStoredData('shivaniCart', cart);
+      loadCartPage();
+    } else if (element.matches('[data-action="order-status"]')) {
+      updateOrderStatus(Number(element.dataset.id), element.value, element);
+    } else if (element.id === 'productImage' && element.files[0]) {
+      const preview = document.getElementById('productImagePreview');
+      preview.src = URL.createObjectURL(element.files[0]);
+      preview.classList.remove('hidden');
+    }
+  });
+
+  document.getElementById('shopSearch')?.addEventListener('input', () => {
+    clearTimeout(shopSearchTimer);
+    shopSearchTimer = setTimeout(loadShopProducts, 180);
+  });
+
+  document.getElementById('categoryFilters')?.addEventListener('click', (event) => {
+    const chip = event.target.closest('.category-chip');
+    if (!chip) return;
+    document.querySelectorAll('.category-chip').forEach((item) => item.classList.remove('active'));
+    chip.classList.add('active');
+    loadShopProducts();
+  });
+
+  document.getElementById('customerLoginForm')?.addEventListener('submit', handleCustomerLogin);
+  document.getElementById('customerRegisterForm')?.addEventListener('submit', handleCustomerRegister);
+  document.getElementById('customerLogoutBtn')?.addEventListener('click', logoutCustomer);
+  document.getElementById('refreshCustomerOrders')?.addEventListener('click', loadCustomerOrders);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearInterval(orderUpdateTimer);
+    } else if (getAuthToken() && getStoredData('shivaniUser', {}).role === 'customer') {
+      checkCustomerOrderUpdates();
+      startCustomerOrderUpdatePolling();
+    }
+  });
+  document.getElementById('enquiryForm')?.addEventListener('submit', handleEnquirySubmit);
+  document.getElementById('adminLoginForm')?.addEventListener('submit', handleAdminLogin);
+  document.getElementById('logoutAdminBtn')?.addEventListener('click', logoutAdmin);
+  document.getElementById('productForm')?.addEventListener('submit', handleProductSubmit);
+  document.getElementById('cancelProductEdit')?.addEventListener('click', resetProductForm);
+  document.getElementById('checkoutForm')?.addEventListener('submit', handleCheckoutSubmit);
+  document.getElementById('roleSelector')?.addEventListener('change', (event) => {
+    if (event.target.value === 'admin') {
+      window.location.href = 'admin.html';
+      return;
+    }
+    setRole('customer');
+    window.location.href = 'index.html';
+  });
+}
+
+async function init() {
+  startHeroSlider();
+  if (!Array.isArray(getStoredData('shivaniCart', []))) saveStoredData('shivaniCart', []);
+  if (!Array.isArray(getStoredData('shivaniWishlist', []))) saveStoredData('shivaniWishlist', []);
+  updateRoleSelectors();
+  updateCartBadge();
+  bindActions();
+  renderCustomerAccount();
+  if (getAuthToken()) {
+    try {
+      const response = await apiFetch('/me');
+      localStorage.setItem('shivaniUser', JSON.stringify(response.user));
+    } catch (error) {
+      console.error('Saved login session could not be verified:', error);
+      setAuthToken('');
+      localStorage.removeItem('shivaniUser');
+    }
+    renderCustomerAccount();
+    if (getAuthToken() && getStoredData('shivaniUser', {}).role === 'customer') {
+      if (document.getElementById('customerOrdersList')) {
+        await loadCustomerOrders();
+      } else {
+        try {
+          await initializeCustomerOrderPolling();
+        } catch (error) {
+          console.error('Unable to start customer order notifications:', error);
+        }
+      }
+    }
+  }
+  if (window.location.pathname.endsWith('admin.html')) {
+    await loadProducts();
+    await loadAdminDashboard();
+    return;
+  }
+  if (document.getElementById('categoryFilters')) {
+    await loadShopCategories();
+    await loadShopProducts();
+  } else {
+    await loadProducts();
+  }
+  await loadCartPage();
+}
+
+document.addEventListener('DOMContentLoaded', init);
